@@ -13,11 +13,16 @@ to "click", and an album-cover-style live filter gets stamped there.
 Layout of this file
 -------------------
   utils ............ colours, rect maths, text helpers, model download
-  Style ............ data-driven cover style + parsing/loading (built-ins + covers.json)
-  effects .......... pixelate / grain / bw / duotone / blur / posterize
+  text ............. TrueType rendering via Pillow (any script, e.g. Devanagari) + compositing
+  Style ............ data-driven cover style + parsing/loading (covers.json + built-ins)
+  effects .......... pixelate / grain / bw / duotone / blur / posterize / tint / contrast /
+                     saturation / vignette / sketch
+  decor ............ barcode / label / sparkles / text / advisory / scribbles / stamp
+  face stickers .... procedural stickers pinned to face-mesh landmarks
   Sticker .......... one placed cover: cached static layers + live per-frame content
   HandTracker ...... MediaPipe Tasks HandLandmarker (VIDEO mode)
   Segmenter ........ MediaPipe Tasks ImageSegmenter (confidence masks)
+  FaceTracker ...... MediaPipe Tasks FaceLandmarker (only if a style uses face stickers)
   Gesture .......... two-hand pinch state machine (pure logic, testable)
   App .............. glue: per-frame pipeline, drawing, keys
   main ............. camera loop, CLI, --pick-slot helper
@@ -32,11 +37,17 @@ import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Sequence
 
 import cv2
 import numpy as np
+
+try:   # Pillow renders TrueType fonts (Hindi, Times, Helvetica...); optional
+    from PIL import Image as PILImage, ImageDraw, ImageFont
+except ImportError:  # pragma: no cover
+    PILImage = ImageDraw = ImageFont = None
 
 APP_NAME = "Album Cover Hand Filter"
 ROOT = Path(__file__).resolve().parent
@@ -48,6 +59,8 @@ MODEL_URLS = {
                             "hand_landmarker/float16/1/hand_landmarker.task",
     "selfie_segmenter.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
                                "selfie_segmenter/float16/latest/selfie_segmenter.tflite",
+    "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+                            "face_landmarker/float16/1/face_landmarker.task",
 }
 
 MAX_STICKERS = 24          # oldest covers are dropped beyond this, to keep FPS sane
@@ -209,10 +222,177 @@ def ensure_model(name: str) -> Path:
 
 
 # =============================================================================
+# TrueType text (Pillow) + premultiplied compositing
+# =============================================================================
+FONT_DIRS = [
+    Path("/System/Library/Fonts"), Path("/System/Library/Fonts/Supplemental"),
+    Path("/Library/Fonts"), Path.home() / "Library" / "Fonts",
+    Path("/usr/share/fonts/truetype"), Path("C:/Windows/Fonts"),
+]
+ADVISORY_FONTS = [("HelveticaNeue.ttc", "Condensed Bold"), ("Arial Narrow Bold.ttf", None),
+                  ("Impact.ttf", None)]
+_warned: set = set()
+
+
+def warn_once(msg: str) -> None:
+    if msg not in _warned:
+        _warned.add(msg)
+        warn(msg)
+
+
+def resolve_font(spec, base_dir: Optional[Path] = None) -> Optional[Path]:
+    """Font file name/path (or a list of fallbacks) -> existing file.
+    Relative names are looked up next to covers.json, in the project, then in the system font folders."""
+    names = [spec] if isinstance(spec, (str, Path)) else list(spec or [])
+    for name in names:
+        p = Path(str(name)).expanduser()
+        cands = [p] if p.is_absolute() else ([base_dir / p] if base_dir else []) + [ROOT / p] + [d / p for d in FONT_DIRS]
+        for c in cands:
+            if c.is_file():
+                return c
+    return None
+
+
+@lru_cache(maxsize=64)
+def _face_index(path: str, style: str) -> int:
+    """Index of the face called `style` inside a .ttc collection (0 if not found / not given)."""
+    if not style or PILImage is None:
+        return 0
+    want = style.lower()
+    for i in range(64):
+        try:
+            f = ImageFont.truetype(path, 12, index=i)
+        except OSError:
+            break
+        if f.getname()[1].lower() == want:
+            return i
+    warn_once(f"font {Path(path).name}: no face named {style!r}, using the default face")
+    return 0
+
+
+@lru_cache(maxsize=1)
+def advisory_font() -> Optional[tuple]:
+    for name, style in ADVISORY_FONTS:
+        p = resolve_font(name)
+        if p is not None:
+            return (p, style)
+    return None
+
+
+def _text_mask(text: str, font_path: Path, font_style: Optional[str], size: int,
+               tracking: float) -> Optional[np.ndarray]:
+    """Anti-aliased coverage mask (uint8) of one line of text, cropped tight to the ink."""
+    font = ImageFont.truetype(str(font_path), size, index=_face_index(str(font_path), font_style or ""))
+    track = tracking * size
+    if track:
+        widths = [font.getlength(ch) for ch in text]
+        total = sum(widths) + track * (len(text) - 1)
+    else:
+        total = font.getlength(text)
+    pad = size
+    img = PILImage.new("L", (int(total + 2 * pad), int(size * 2.4 + 2 * pad)), 0)
+    draw = ImageDraw.Draw(img)
+    if track:
+        x = float(pad)
+        for ch, wd in zip(text, widths):
+            draw.text((x, pad), ch, font=font, fill=255)
+            x += wd + track
+    else:
+        draw.text((pad, pad), text, font=font, fill=255)
+    a = np.asarray(img)
+    ys, xs = np.nonzero(a)
+    if not len(xs):
+        return None
+    return a[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def render_text(text: str, font_path: Path, font_style: Optional[str], color: BGR, *,
+                ink_h: Optional[float] = None, ink_w: Optional[float] = None,
+                max_w: Optional[float] = None, tracking: float = 0.0,
+                shadow: Optional[BGR] = None, shadow_offset=(0.0, 0.0)) -> Optional[np.ndarray]:
+    """Render text with a TrueType font -> tight PREMULTIPLIED BGRA image.
+
+    Size: the ink is `ink_h` px tall, or exactly `ink_w` px wide if given; then shrunk to `max_w`.
+    shadow_offset is (dx, dy) as a fraction of the ink height."""
+    if PILImage is None or not text:
+        return None
+    probe = _text_mask(text, font_path, font_style, 100, tracking)
+    if probe is None:
+        return None
+    ph, pw = probe.shape
+    scale = (ink_w / pw) if ink_w else ((ink_h or ph) / ph)
+    if max_w and pw * scale > max_w:
+        scale = max_w / pw
+    mask = _text_mask(text, font_path, font_style, max(4, int(round(100 * scale))), tracking)
+    if mask is None:
+        return None
+    h, w = mask.shape
+    dx, dy = (int(round(shadow_offset[0] * h)), int(round(shadow_offset[1] * h))) if shadow else (0, 0)
+    out = np.zeros((h + abs(dy), w + abs(dx), 4), np.uint8)
+    tx, ty = max(0, -dx), max(0, -dy)
+
+    def layer(colour, x0, y0):
+        lay = np.zeros_like(out)
+        a = mask.astype(np.float32)[..., None] / 255.0
+        lay[y0:y0 + h, x0:x0 + w, :3] = (np.array(colour, np.float32) * a + 0.5).astype(np.uint8)
+        lay[y0:y0 + h, x0:x0 + w, 3] = mask
+        return lay
+
+    if shadow is not None:
+        out = layer(shadow, tx + dx, ty + dy)
+    paste_premult(out, layer(color, tx, ty), out.shape[1] / 2, out.shape[0] / 2)
+    return out
+
+
+def paste_premult(dst: np.ndarray, src: np.ndarray, cx: float, cy: float) -> None:
+    """Composite a premultiplied BGRA `src` centred at (cx, cy) onto `dst` in place.
+    dst may be premultiplied BGRA or opaque BGR. Clipped to dst."""
+    h, w = src.shape[:2]
+    H, W = dst.shape[:2]
+    x0, y0 = int(round(cx - w / 2)), int(round(cy - h / 2))
+    dx0, dy0, dx1, dy1 = max(0, x0), max(0, y0), min(W, x0 + w), min(H, y0 + h)
+    if dx1 <= dx0 or dy1 <= dy0:
+        return
+    s = src[dy0 - y0:dy1 - y0, dx0 - x0:dx1 - x0].astype(np.float32)
+    d = dst[dy0:dy1, dx0:dx1].astype(np.float32)
+    inv = 1.0 - s[..., 3:4] / 255.0
+    n = dst.shape[2]
+    dst[dy0:dy1, dx0:dx1] = np.clip(s[..., :n] + d * inv + 0.5, 0, 255).astype(np.uint8)
+
+
+def premultiply(bgra: np.ndarray) -> np.ndarray:
+    a = bgra[..., 3:4].astype(np.float32) / 255.0
+    out = bgra.copy()
+    out[..., :3] = (bgra[..., :3].astype(np.float32) * a + 0.5).astype(np.uint8)
+    return out
+
+
+def blit_sprite(dst: np.ndarray, sprite: np.ndarray, center, scale: float, angle_deg: float) -> None:
+    """Draw a premultiplied BGRA sprite scaled + rotated (CCW degrees) centred at `center`."""
+    h, w = sprite.shape[:2]
+    if scale <= 0:
+        return
+    if scale < 0.75:   # pre-shrink with area filter to avoid aliasing
+        nw, nh = max(2, int(round(w * scale))), max(2, int(round(h * scale)))
+        sprite = cv2.resize(sprite, (nw, nh), interpolation=cv2.INTER_AREA)
+        scale *= w / nw
+        h, w = nh, nw
+    size = int(math.ceil(max(h, w) * scale * 1.42)) + 2
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), angle_deg, scale)
+    M[0, 2] += size / 2 - w / 2
+    M[1, 2] += size / 2 - h / 2
+    warped = cv2.warpAffine(sprite, M, (size, size), flags=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+    paste_premult(dst, warped, center[0], center[1])
+
+
+# =============================================================================
 # Style
 # =============================================================================
-KNOWN_EFFECTS = ("pixelate", "grain", "bw", "duotone", "blur", "posterize")
-KNOWN_DECOR = ("barcode", "label", "sparkles")
+KNOWN_EFFECTS = ("pixelate", "grain", "bw", "duotone", "blur", "posterize",
+                 "tint", "contrast", "saturation", "vignette", "sketch")
+KNOWN_DECOR = ("barcode", "label", "sparkles", "text", "advisory", "scribbles", "stamp")
+BASE_LAYER_DECOR = ("scribbles", "stamp")          # drawn under the live slot by default
 
 
 @dataclass
@@ -231,15 +411,30 @@ class Style:
     duotone: tuple = ((60, 20, 30), (200, 235, 255))
     blur_radius: int = 6
     levels: int = 4
+    tint: BGR = (180, 160, 255)
+    tint_strength: float = 0.25
+    contrast: float = 1.0
+    brightness: float = 0.0
+    saturation: float = 1.0
+    vignette: float = 0.5
+    sketch_blur: int = 21
     texture: float = 0.0                         # static grain baked into the background
     title: Optional[str] = None
     title_color: BGR = (255, 255, 255)
     title_pos: tuple = (0.5, 0.1)
-    title_size: float = 0.08                     # fraction of cover height
-    title_font: int = cv2.FONT_HERSHEY_DUPLEX
+    title_size: float = 0.08                     # ink height, fraction of cover height
+    title_width: Optional[float] = None          # if set: ink width, fraction of cover width
+    title_font: int = cv2.FONT_HERSHEY_DUPLEX    # Hershey fallback
+    title_font_file: Optional[Path] = None       # TrueType font (preferred)
+    title_font_style: Optional[str] = None       # face inside a .ttc, e.g. "Bold Italic"
+    title_tracking: float = 0.0                  # extra letter spacing, fraction of font size
+    title_shadow: Optional[BGR] = None
+    title_shadow_offset: tuple = (0.04, 0.05)    # fraction of ink height
     overlay: Optional[np.ndarray] = None         # BGRA, drawn on top of everything
     aspect: Optional[float] = None               # w/h, fitted inside the hand box
-    decor: list = field(default_factory=list)    # extra vector bits (barcode/label/sparkles)
+    decor: list = field(default_factory=list)    # barcode/label/sparkles/text/advisory/scribbles/stamp
+    face_layout: list = field(default_factory=list)       # face stickers (see make_face_layout)
+    face_text_sprite: Optional[np.ndarray] = None         # e.g. letter tiles on the lip
     source: str = "built-in"
 
     def __post_init__(self) -> None:
@@ -249,6 +444,13 @@ class Style:
         n = max(2, int(self.levels))
         step = 255.0 / (n - 1)
         self.post_lut = np.round(np.round(np.arange(256) / step) * step).clip(0, 255).astype(np.uint8)
+        v = np.arange(256, dtype=np.float32)
+        s = float(np.clip(self.tint_strength, 0, 1))
+        self.tint_lut = np.clip(v[:, None] * (1 - s) + np.array(self.tint, np.float32) * s + 0.5,
+                                0, 255).astype(np.uint8).reshape(1, 256, 3)
+        self.contrast_lut = np.clip((v - 128) * self.contrast + 128 + self.brightness + 0.5,
+                                    0, 255).astype(np.uint8)
+        self.vig_cache: dict = {}
 
 
 def _parse_colours(value, what: str, n_max: int = 2) -> tuple:
@@ -287,7 +489,17 @@ def load_image(path: Path) -> Optional[np.ndarray]:
     return img
 
 
-def _parse_decor(items, where: str) -> list:
+def _font_or_warn(spec, base_dir: Optional[Path], where: str) -> Optional[Path]:
+    if PILImage is None:
+        warn_once("Pillow is not installed (pip install pillow): TrueType fonts fall back to OpenCV's font")
+        return None
+    p = resolve_font(spec, base_dir)
+    if p is None:
+        warn(f"{where}: font {spec!r} not found, using OpenCV's built-in font")
+    return p
+
+
+def _parse_decor(items, where: str, base_dir: Optional[Path]) -> list:
     out = []
     for d in items or []:
         if not isinstance(d, dict) or d.get("type") not in KNOWN_DECOR:
@@ -299,6 +511,10 @@ def _parse_decor(items, where: str) -> list:
                 d[key] = hex_to_bgr(d[key])
         if "colors" in d:
             d["colors"] = [hex_to_bgr(c) for c in d["colors"]]
+        font = d.get("font")
+        if d["type"] == "text" and font and not (isinstance(font, str) and font.lower() in FONTS):
+            d["_font_path"] = _font_or_warn(d["font"], base_dir, where)
+        d.setdefault("layer", "base" if d["type"] in BASE_LAYER_DECOR else "top")
         out.append(d)
     return out
 
@@ -369,8 +585,14 @@ def parse_style(d: dict, base_dir: Optional[Path], source: str = "built-in") -> 
             kw["blur_radius"] = max(1, int(d["blur_radius"]))
         if "levels" in d:
             kw["levels"] = max(2, int(d["levels"]))
-        if "texture" in d:
-            kw["texture"] = max(0.0, float(d["texture"]))
+        if "tint" in d:
+            kw["tint"] = hex_to_bgr(d["tint"])
+        for key, lo, hi in (("tint_strength", 0.0, 1.0), ("contrast", 0.0, 5.0), ("brightness", -255.0, 255.0),
+                            ("saturation", 0.0, 4.0), ("vignette", 0.0, 1.0), ("texture", 0.0, 255.0)):
+            if key in d:
+                kw[key] = min(max(float(d[key]), lo), hi)
+        if "sketch_blur" in d:
+            kw["sketch_blur"] = max(3, int(d["sketch_blur"]) | 1)
 
         if d.get("title"):
             kw["title"] = str(d["title"])
@@ -380,16 +602,34 @@ def parse_style(d: dict, base_dir: Optional[Path], source: str = "built-in") -> 
             kw["title_pos"] = _floats(d["title_pos"], 2, f"{where} title_pos")
         if "title_size" in d:
             kw["title_size"] = max(0.0, float(d["title_size"]))
+        if d.get("title_width"):
+            kw["title_width"] = max(0.01, float(d["title_width"]))
         if "title_font" in d:
-            f = str(d["title_font"]).lower()
-            if f not in FONTS:
-                warn(f"{where}: unknown title_font {f!r} (known: {', '.join(FONTS)})")
-            kw["title_font"] = FONTS.get(f, cv2.FONT_HERSHEY_DUPLEX)
+            f = d["title_font"]
+            if isinstance(f, str) and f.lower() in FONTS:
+                kw["title_font"] = FONTS[f.lower()]
+            else:
+                kw["title_font_file"] = _font_or_warn(f, base_dir, where)
+        if d.get("title_font_style"):
+            kw["title_font_style"] = str(d["title_font_style"])
+        if "title_tracking" in d:
+            kw["title_tracking"] = float(d["title_tracking"])
+        if d.get("title_shadow"):
+            kw["title_shadow"] = hex_to_bgr(d["title_shadow"])
+        if "title_shadow_offset" in d:
+            kw["title_shadow_offset"] = _floats(d["title_shadow_offset"], 2, f"{where} title_shadow_offset")
 
         if d.get("aspect") is not None:
             a = float(d["aspect"])
             kw["aspect"] = a if a > 0 else None
-        kw["decor"] = _parse_decor(d.get("decor"), where)
+        kw["decor"] = _parse_decor(d.get("decor"), where, base_dir)
+
+        fs = d.get("face_stickers")
+        if fs:
+            cfg = fs if isinstance(fs, dict) else {}
+            kw["face_layout"] = make_face_layout(cfg)
+            if cfg.get("lip_text"):
+                kw["face_text_sprite"] = make_text_sticker(str(cfg["lip_text"]))
         return Style(**kw)
     except (ValueError, TypeError, KeyError) as e:
         warn(f"{where}: {e} -> skipped")
@@ -440,6 +680,7 @@ BUILTIN_STYLES: list[dict] = [
 
 
 def load_styles(json_path: Optional[Path], only_custom: bool = False) -> list[Style]:
+    """covers.json styles first (in file order), then the built-ins."""
     custom: list[Style] = []
     if json_path is not None:
         if not json_path.is_file():
@@ -466,7 +707,7 @@ def load_styles(json_path: Optional[Path], only_custom: bool = False) -> list[St
             return custom
         warn("--only-custom given but no custom styles loaded; using the built-ins")
     builtins = [s for s in (parse_style(d, None) for d in BUILTIN_STYLES) if s is not None]
-    return builtins + custom
+    return custom + builtins
 
 
 # =============================================================================
@@ -474,6 +715,18 @@ def load_styles(json_path: Optional[Path], only_custom: bool = False) -> list[St
 # =============================================================================
 def to_gray(img: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
+def _vignette_mask(style: Style, h: int, w: int) -> np.ndarray:
+    key = (h, w)
+    m = style.vig_cache.get(key)
+    if m is None:
+        yy = np.linspace(-1, 1, h, dtype=np.float32)[:, None]
+        xx = np.linspace(-1, 1, w, dtype=np.float32)[None, :]
+        r2 = np.clip((xx * xx + yy * yy) / 2.0, 0, 1)
+        m = (1.0 - style.vignette * r2 ** 1.3)[..., None].astype(np.float32)
+        style.vig_cache[key] = m
+    return m
 
 
 def apply_effects(img: np.ndarray, style: Style) -> np.ndarray:
@@ -499,6 +752,20 @@ def apply_effects(img: np.ndarray, style: Style) -> np.ndarray:
             out = cv2.GaussianBlur(out, (k, k), 0)
         elif eff == "grain" and style.grain > 0:
             out = add_grain(out, style.grain)
+        elif eff == "tint":
+            out = cv2.LUT(out, style.tint_lut)
+        elif eff == "contrast":
+            out = cv2.LUT(out, style.contrast_lut)
+        elif eff == "saturation":
+            gray = cv2.cvtColor(to_gray(out), cv2.COLOR_GRAY2BGR)
+            out = cv2.addWeighted(out, style.saturation, gray, 1.0 - style.saturation, 0)
+        elif eff == "vignette":
+            out = (out.astype(np.float32) * _vignette_mask(style, h, w)).astype(np.uint8)
+        elif eff == "sketch":   # pencil drawing: colour-dodge of the gray image with its blurred negative
+            gray = to_gray(out)
+            k = int(style.sketch_blur) | 1
+            blur = cv2.GaussianBlur(255 - gray, (k, k), 0)
+            out = cv2.cvtColor(cv2.divide(gray, 255 - blur, scale=256), cv2.COLOR_GRAY2BGR)
     if out is img:
         out = img.copy()
     return out
@@ -519,27 +786,124 @@ def mask_to_alpha(mask: np.ndarray) -> np.ndarray:
 
 
 # =============================================================================
-# Sticker  (one placed cover)
+# decor (vector bits drawn onto a premultiplied BGRA canvas)
 # =============================================================================
-def _draw_decor(top: np.ndarray, d: dict, w: int, h: int) -> None:
+def _pm(color: BGR, alpha: float = 1.0) -> tuple:
+    """Premultiplied BGRA tuple for cv2 drawing on a premultiplied canvas."""
+    return (color[0] * alpha, color[1] * alpha, color[2] * alpha, 255 * alpha)
+
+
+def _draw_text_any(canvas: np.ndarray, text: str, center, ink_h: float, color: BGR, *,
+                   font_path: Optional[Path] = None, font_style: Optional[str] = None,
+                   ink_w: Optional[float] = None, max_w: Optional[float] = None,
+                   tracking: float = 0.0, shadow: Optional[BGR] = None, shadow_offset=(0.04, 0.05),
+                   hershey: int = cv2.FONT_HERSHEY_DUPLEX) -> None:
+    """TrueType text if a font file is available, else OpenCV Hershey text."""
+    if font_path is not None and PILImage is not None:
+        img = render_text(text, font_path, font_style, color, ink_h=ink_h, ink_w=ink_w, max_w=max_w,
+                          tracking=tracking, shadow=shadow, shadow_offset=shadow_offset)
+        if img is not None:
+            paste_premult(canvas, img, center[0], center[1])
+        return
+    if shadow is not None:
+        off = (center[0] + shadow_offset[0] * ink_h, center[1] + shadow_offset[1] * ink_h)
+        draw_text_fit(canvas, text, off, ink_h, max_w or ink_w or 1e9, _pm(shadow), hershey)
+    draw_text_fit(canvas, text, center, ink_h, max_w or ink_w or 1e9, _pm(color), hershey)
+
+
+def _draw_advisory(canvas: np.ndarray, d: dict, w: int, h: int) -> None:
+    """Black/white explicit-content style label."""
+    lw = max(30, int(float(d.get("size", 0.1)) * w))
+    lh = max(18, int(lw * 0.62))
+    cx, cy = d.get("pos", [0.9, 0.92])
+    block = np.zeros((lh, lw, 4), np.uint8)
+    block[:] = (0, 0, 0, 255)
+    m = max(1, lw // 28)
+    block[int(lh * 0.30):int(lh * 0.73), m:lw - m] = (255, 255, 255, 255)
+    font = advisory_font()
+    fpath, fstyle = font if font else (None, None)
+    white, black = (255, 255, 255), (0, 0, 0)
+    for text, col, y, iw in (("PARENTAL", white, 0.155, 0.70), ("ADVISORY", black, 0.515, 0.86),
+                             ("EXPLICIT CONTENT", white, 0.865, 0.80)):
+        ih = lh * (0.30 if text == "ADVISORY" else 0.13)
+        _draw_text_any(block, text, (lw / 2, lh * y), ih, col, font_path=fpath, font_style=fstyle,
+                       ink_w=None, max_w=lw * iw)
+    paste_premult(canvas, block, cx * w, cy * h)
+
+
+def _draw_scribbles(canvas: np.ndarray, d: dict, w: int, h: int) -> None:
+    """Faint cursive-looking handwriting lines (prolate trochoids), like an old letter."""
+    rng = np.random.default_rng(d.get("seed", 5))
+    ax, ay, aw, ah = d.get("area", [0.02, 0.02, 0.96, 0.96])
+    rows = max(1, int(d.get("rows", 16)))
+    col = _pm(d.get("color", (70, 70, 80)), float(d.get("opacity", 0.28)))
+    line_h = ah * h / rows
+    a = line_h * 0.055
+    thick = max(1, int(round(line_h * 0.045)))
+    for r in range(rows):
+        base_y = ay * h + (r + 0.6) * line_h
+        x = ax * w + rng.random() * line_h
+        slope = rng.uniform(-0.04, 0.04)
+        x_end = (ax + aw) * w
+        while x < x_end:
+            n_letters = int(rng.integers(2, 9))
+            heights = rng.uniform(0.08, 0.24, n_letters) * line_h
+            heights[rng.random(n_letters) < 0.3] *= rng.uniform(1.8, 3.0)    # ascenders / capitals
+            widths = rng.uniform(0.5, 1.7, n_letters)                       # letter widths vary
+            loopy = rng.uniform(0.2, 0.75, n_letters)                       # how loopy each letter is
+            t = np.linspace(0, n_letters * 2 * math.pi, n_letters * 16)
+            li = np.minimum((t / (2 * math.pi)).astype(int), n_letters - 1)
+            b = heights[li]
+            adv = np.concatenate([[0.0], np.cumsum(a * widths[li][1:] * np.diff(t))])
+            jitter = np.cumsum(rng.normal(0, line_h * 0.004, len(t)))       # shaky hand
+            py = base_y - b * (1 - np.cos(t)) * 0.5 + jitter
+            px = x + adv - b * loopy[li] * np.sin(t) + (base_y - py) * 0.3  # slanted
+            py = py + slope * (px - ax * w)
+            pts = np.stack([px, py], 1).astype(np.int32)
+            cv2.polylines(canvas, [pts], False, col, thick, cv2.LINE_AA)
+            x = float(px[-1]) + line_h * rng.uniform(0.25, 0.9)
+
+
+def _draw_stamp(canvas: np.ndarray, d: dict, w: int, h: int) -> None:
+    """Faded postmark: double ring + wavy cancellation lines."""
+    cx, cy = d.get("pos", [0.15, 0.8])
+    r = float(d.get("size", 0.09)) * w
+    col = _pm(d.get("color", (60, 60, 70)), float(d.get("opacity", 0.3)))
+    th = max(1, int(r * 0.035))
+    c = (int(cx * w), int(cy * h))
+    cv2.circle(canvas, c, int(r), col, th, cv2.LINE_AA)
+    cv2.circle(canvas, c, int(r * 0.72), col, th, cv2.LINE_AA)
+    for k in range(4):
+        xs = np.linspace(c[0] + r * 1.1, c[0] + r * 3.2, 40)
+        ys = c[1] - r * 0.5 + k * r * 0.33 + np.sin(xs / (r * 0.18)) * r * 0.07
+        cv2.polylines(canvas, [np.stack([xs, ys], 1).astype(np.int32)], False, col, th, cv2.LINE_AA)
+    if d.get("text"):
+        draw_text_fit(canvas, str(d["text"]), c, r * 0.22, r * 1.2, col, cv2.FONT_HERSHEY_SIMPLEX, 1.0)
+
+
+def _draw_decor(canvas: np.ndarray, d: dict, w: int, h: int) -> None:
     kind = d["type"]
     if kind == "barcode":
         cx, cy = d.get("pos", [0.5, 0.9])
         bw, bh = d.get("size", [0.16, 0.07])
         pw, ph = max(8, int(bw * w)), max(6, int(bh * h))
         x0, y0 = int(cx * w - pw / 2), int(cy * h - ph / 2)
-        cv2.rectangle(top, (x0, y0), (x0 + pw, y0 + ph), (255, 255, 255, 255), -1)
+        cv2.rectangle(canvas, (x0, y0), (x0 + pw, y0 + ph), (255, 255, 255, 255), -1)
         rng = np.random.default_rng(d.get("seed", 42))
         x = x0 + max(2, pw // 14)
         end = x0 + pw - max(2, pw // 14)
-        bar_h = int(ph * 0.78)
+        digits = d.get("digits")
+        bar_h = int(ph * (0.68 if digits else 0.78))
         unit = max(1, pw // 70)
         while x < end:
             bwid = unit * int(rng.integers(1, 4))
             if rng.random() < 0.62:
-                cv2.rectangle(top, (x, y0 + 2), (min(x + bwid - 1, end), y0 + 2 + bar_h),
+                cv2.rectangle(canvas, (x, y0 + 2), (min(x + bwid - 1, end), y0 + 2 + bar_h),
                               (0, 0, 0, 255), -1)
             x += bwid
+        if digits:
+            draw_text_fit(canvas, str(digits), (x0 + pw / 2, y0 + ph * 0.86), ph * 0.13, pw * 0.92,
+                          (0, 0, 0, 255), cv2.FONT_HERSHEY_SIMPLEX, 0.8)
     elif kind == "label":
         cx, cy = d.get("pos", [0.85, 0.92])
         size = float(d.get("size", 0.03)) * h
@@ -552,8 +916,8 @@ def _draw_decor(top: np.ndarray, d: dict, w: int, h: int) -> None:
         (tw, th), _ = cv2.getTextSize(text, font, scale, thick)
         pad = max(2, int(th * 0.45))
         x0, y0 = int(cx * w - tw / 2 - pad), int(cy * h - th / 2 - pad)
-        cv2.rectangle(top, (x0, y0), (x0 + tw + 2 * pad, y0 + th + 2 * pad), (*bg, 255), -1)
-        cv2.putText(top, text, (x0 + pad, y0 + pad + th), font, scale, (*col, 255), thick, cv2.LINE_AA)
+        cv2.rectangle(canvas, (x0, y0), (x0 + tw + 2 * pad, y0 + th + 2 * pad), (*bg, 255), -1)
+        cv2.putText(canvas, text, (x0 + pad, y0 + pad + th), font, scale, (*col, 255), thick, cv2.LINE_AA)
     elif kind == "sparkles":
         ax, ay, aw, ah = d.get("area", [0, 0, 1, 1])
         rng = np.random.default_rng(d.get("seed", 1))
@@ -568,13 +932,219 @@ def _draw_decor(top: np.ndarray, d: dict, w: int, h: int) -> None:
                 s = r * 0.28
                 pts = np.array([[px, py - r], [px + s, py - s], [px + r, py], [px + s, py + s],
                                 [px, py + r], [px - s, py + s], [px - r, py], [px - s, py - s]], np.int32)
-                cv2.fillPoly(top, [pts], col, cv2.LINE_AA)
+                cv2.fillPoly(canvas, [pts], col, cv2.LINE_AA)
             else:                    # dot
-                cv2.circle(top, (px, py), max(2, int(r * 0.45)), col, -1, cv2.LINE_AA)
+                cv2.circle(canvas, (px, py), max(2, int(r * 0.45)), col, -1, cv2.LINE_AA)
+    elif kind == "text":
+        cx, cy = d.get("pos", [0.5, 0.5])
+        _draw_text_any(canvas, str(d.get("text", "")), (cx * w, cy * h), float(d.get("size", 0.05)) * h,
+                       d.get("color", (255, 255, 255)), font_path=d.get("_font_path"),
+                       font_style=d.get("font_style"),
+                       ink_w=float(d["width"]) * w if d.get("width") else None, max_w=0.95 * w,
+                       tracking=float(d.get("tracking", 0.0)),
+                       shadow=d.get("shadow") and hex_to_bgr(d["shadow"]),
+                       hershey=FONTS.get(str(d.get("font", "duplex")).lower(), cv2.FONT_HERSHEY_DUPLEX))
+    elif kind == "advisory":
+        _draw_advisory(canvas, d, w, h)
+    elif kind == "scribbles":
+        _draw_scribbles(canvas, d, w, h)
+    elif kind == "stamp":
+        _draw_stamp(canvas, d, w, h)
+
+
+# =============================================================================
+# face stickers
+# =============================================================================
+# MediaPipe face-mesh landmark ids (478-point model) for the areas stickers go on.
+FACE_REGIONS = {
+    "forehead": [10, 151, 9, 108, 337, 109, 338, 67, 297, 69, 299, 104, 333, 103, 332, 107, 336],
+    "cheeks": [50, 280, 101, 330, 118, 347, 117, 346, 123, 352, 205, 425, 187, 411, 36, 266,
+               116, 345, 111, 340, 147, 376, 100, 329],
+    "temples": [21, 251, 54, 284, 162, 389, 139, 368, 70, 300, 226, 446],
+}
+FACE_REGION_WEIGHTS = {"forehead": 0.42, "cheeks": 0.44, "temples": 0.14}
+LM_FACE_LEFT, LM_FACE_RIGHT = 234, 454          # face width
+LM_EYE_A, LM_EYE_B = 33, 263                    # roll
+LM_LIP_BOTTOM = 17
+
+
+def _die_cut(canvas: np.ndarray, outline_px: int) -> np.ndarray:
+    """Add a white sticker border around the drawn shape (straight BGRA), return premultiplied."""
+    shape = canvas[..., 3] > 0
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * outline_px + 1, 2 * outline_px + 1))
+    border = cv2.dilate(shape.astype(np.uint8), k).astype(bool) & ~shape
+    out = canvas.copy()
+    out[border] = (255, 255, 255, 255)
+    soft = cv2.GaussianBlur(out[..., 3], (3, 3), 0)          # slightly soften the cut edge
+    out[..., 3] = np.maximum(soft, out[..., 3] * (soft > 250))
+    return premultiply(out)
+
+
+@lru_cache(maxsize=1)
+def sticker_sprites(px: int = 96) -> tuple:
+    """(icons, gems): lists of premultiplied BGRA sprites, drawn procedurally."""
+    def blank():
+        return np.zeros((px, px, 4), np.uint8)
+
+    c = px / 2
+    r = px * 0.36
+    icons, gems = [], []
+
+    def star(col):
+        im = blank()
+        pts = [(c + (r if i % 2 == 0 else r * 0.45) * math.sin(i * math.pi / 5),
+                c - (r if i % 2 == 0 else r * 0.45) * math.cos(i * math.pi / 5)) for i in range(10)]
+        cv2.fillPoly(im, [np.array(pts, np.int32)], (*col, 255), cv2.LINE_AA)
+        cv2.circle(im, (int(c - r * 0.15), int(c - r * 0.2)), max(1, int(r * 0.12)), (255, 255, 255, 255), -1, cv2.LINE_AA)
+        return im
+
+    def heart(col):
+        im = blank()
+        t = np.linspace(0, 2 * math.pi, 80)
+        x = 16 * np.sin(t) ** 3
+        y = -(13 * np.cos(t) - 5 * np.cos(2 * t) - 2 * np.cos(3 * t) - np.cos(4 * t))
+        pts = np.stack([c + x * r / 17, c + y * r / 17 + r * 0.05], 1).astype(np.int32)
+        cv2.fillPoly(im, [pts], (*col, 255), cv2.LINE_AA)
+        cv2.ellipse(im, (int(c - r * 0.4), int(c - r * 0.35)), (max(1, int(r * 0.15)), max(1, int(r * 0.08))),
+                    -40, 0, 360, (255, 255, 255, 255), -1, cv2.LINE_AA)
+        return im
+
+    def butterfly(col, col2):
+        im = blank()
+        for sx in (-1, 1):
+            cv2.ellipse(im, (int(c + sx * r * 0.48), int(c - r * 0.3)), (int(r * 0.5), int(r * 0.42)),
+                        sx * 25, 0, 360, (*col, 255), -1, cv2.LINE_AA)
+            cv2.ellipse(im, (int(c + sx * r * 0.4), int(c + r * 0.38)), (int(r * 0.36), int(r * 0.3)),
+                        -sx * 25, 0, 360, (*col2, 255), -1, cv2.LINE_AA)
+            cv2.circle(im, (int(c + sx * r * 0.55), int(c - r * 0.35)), max(1, int(r * 0.13)),
+                       (255, 255, 255, 255), -1, cv2.LINE_AA)
+        cv2.line(im, (int(c), int(c - r * 0.6)), (int(c), int(c + r * 0.6)), (40, 30, 30, 255),
+                 max(2, int(r * 0.14)), cv2.LINE_AA)
+        return im
+
+    def flower(petal, centre):
+        im = blank()
+        for i in range(5):
+            a = i * 2 * math.pi / 5
+            cv2.circle(im, (int(c + r * 0.55 * math.sin(a)), int(c - r * 0.55 * math.cos(a))),
+                       int(r * 0.42), (*petal, 255), -1, cv2.LINE_AA)
+        cv2.circle(im, (int(c), int(c)), int(r * 0.33), (*centre, 255), -1, cv2.LINE_AA)
+        return im
+
+    def smiley():
+        im = blank()
+        cv2.circle(im, (int(c), int(c)), int(r), (40, 215, 255, 255), -1, cv2.LINE_AA)
+        for sx in (-1, 1):
+            cv2.ellipse(im, (int(c + sx * r * 0.35), int(c - r * 0.25)), (max(1, int(r * 0.1)), max(1, int(r * 0.2))),
+                        0, 0, 360, (20, 20, 20, 255), -1, cv2.LINE_AA)
+        cv2.ellipse(im, (int(c), int(c + r * 0.1)), (int(r * 0.55), int(r * 0.45)), 0, 20, 160,
+                    (20, 20, 20, 255), max(2, int(r * 0.12)), cv2.LINE_AA)
+        return im
+
+    def gem(col):
+        im = blank()
+        cv2.circle(im, (int(c), int(c)), int(r), (*col, 255), -1, cv2.LINE_AA)
+        dark = tuple(int(v * 0.6) for v in col)
+        cv2.circle(im, (int(c), int(c)), int(r), (*dark, 255), max(2, int(r * 0.14)), cv2.LINE_AA)
+        light = tuple(min(255, int(v + (255 - v) * 0.55)) for v in col)
+        cv2.circle(im, (int(c + r * 0.12), int(c + r * 0.12)), int(r * 0.5), (*light, 255), -1, cv2.LINE_AA)
+        cv2.circle(im, (int(c - r * 0.35), int(c - r * 0.35)), max(1, int(r * 0.2)), (255, 255, 255, 255), -1,
+                   cv2.LINE_AA)
+        return im
+
+    o = max(2, int(px * 0.05))
+    icons += [_die_cut(star((63, 210, 255)), o), _die_cut(heart((143, 93, 255)), o),
+              _die_cut(butterfly((255, 150, 77), (255, 205, 150)), o),
+              _die_cut(flower((200, 120, 255), (109, 230, 255)), o),
+              _die_cut(flower((90, 160, 255), (255, 255, 255)), o), _die_cut(smiley(), o),
+              _die_cut(heart((80, 80, 235)), o), _die_cut(butterfly((214, 93, 155), (245, 160, 220)), o)]
+    for col in [(229, 93, 155), (249, 187, 0), (181, 91, 241), (212, 245, 0), (60, 60, 230),
+                (255, 220, 120), (80, 200, 255)]:
+        gems.append(premultiply(gem(col)))
+    return icons, gems
+
+
+def make_face_layout(cfg: dict) -> list:
+    """Seeded sticker placement in face-relative coordinates.
+    Each item: (landmark_id, (dx, dy) in face widths, sprite_kind, sprite_idx, size in face widths, angle)."""
+    rng = np.random.default_rng(int(cfg.get("seed", 4)))
+    count = int(cfg.get("count", 26))
+    icon_ratio = float(cfg.get("icon_ratio", 0.38))
+    scale = float(cfg.get("scale", 1.0))
+    regions = list(FACE_REGION_WEIGHTS)
+    p = np.array([FACE_REGION_WEIGHTS[k] for k in regions])
+    icons, gems = sticker_sprites()
+    layout = []
+    for _ in range(count):
+        region = regions[int(rng.choice(len(regions), p=p / p.sum()))]
+        lm = int(rng.choice(FACE_REGIONS[region]))
+        off = tuple(float(v) for v in rng.uniform(-0.04, 0.04, 2))
+        if rng.random() < icon_ratio:
+            item = (lm, off, "icon", int(rng.integers(len(icons))), float(rng.uniform(0.11, 0.16)) * scale,
+                    float(rng.uniform(-35, 35)))
+        else:
+            item = (lm, off, "gem", int(rng.integers(len(gems))), float(rng.uniform(0.05, 0.08)) * scale,
+                    float(rng.uniform(0, 360)))
+        layout.append(item)
+    return layout
+
+
+def make_text_sticker(text: str, px: int = 64) -> np.ndarray:
+    """Letter tiles (white square, black letter, each a little tilted) -> premultiplied BGRA strip."""
+    rng = np.random.default_rng(len(text) * 7 + 1)
+    pad = int(px * 0.3)
+    strip = np.zeros((px + 2 * pad, int(len(text) * px * 0.92) + 2 * pad, 4), np.uint8)
+    for i, ch in enumerate(text):
+        tile = np.zeros((px, px, 4), np.uint8)
+        cv2.rectangle(tile, (2, 2), (px - 3, px - 3), (250, 250, 250, 255), -1)
+        cv2.rectangle(tile, (2, 2), (px - 3, px - 3), (120, 120, 120, 255), 1)
+        draw_text_fit(tile, ch, (px / 2, px / 2), px * 0.55, px * 0.8, (20, 20, 20, 255),
+                      cv2.FONT_HERSHEY_DUPLEX, 2.2)
+        M = cv2.getRotationMatrix2D((px / 2, px / 2), float(rng.uniform(-14, 14)), 1.0)
+        tile = cv2.warpAffine(premultiply(tile), M, (px, px), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+        paste_premult(strip, tile, pad + px / 2 + i * px * 0.92, pad + px / 2 + rng.uniform(-3, 3))
+    return strip
+
+
+def draw_face_stickers(region: np.ndarray, faces: Sequence[np.ndarray], origin, style: Style) -> None:
+    """Draw the style's face stickers onto `region` (a BGR view whose top-left is `origin` on screen)."""
+    icons, gems = sticker_sprites()
+    ox, oy = origin
+    for lm in faces:
+        if len(lm) <= max(LM_FACE_RIGHT, LM_EYE_B):
+            continue
+        fw = float(np.linalg.norm(lm[LM_FACE_RIGHT] - lm[LM_FACE_LEFT]))
+        if fw < 12:
+            continue
+        v = lm[LM_EYE_B] - lm[LM_EYE_A]
+        if v[0] < 0:                               # mirrored feed: eye order flips
+            v = -v
+        roll = math.atan2(float(v[1]), float(v[0]))
+        cr, sr = math.cos(roll), math.sin(roll)
+        for idx, (dx, dy), kind, si, size, ang in style.face_layout:
+            spr = icons[si] if kind == "icon" else gems[si]
+            px = lm[idx][0] + (dx * cr - dy * sr) * fw - ox
+            py = lm[idx][1] + (dx * sr + dy * cr) * fw - oy
+            blit_sprite(region, spr, (px, py), size * fw / spr.shape[1], ang - math.degrees(roll))
+        if style.face_text_sprite is not None:
+            spr = style.face_text_sprite
+            p = lm[LM_LIP_BOTTOM]
+            blit_sprite(region, spr, (p[0] - sr * 0.05 * fw - ox, p[1] + cr * 0.05 * fw - oy),
+                        0.4 * fw / spr.shape[1], -6 - math.degrees(roll))
+
+
+# =============================================================================
+# Sticker  (one placed cover)
+# =============================================================================
+def _composite_canvas_onto(base: np.ndarray, canvas: np.ndarray) -> np.ndarray:
+    a = canvas[..., 3:4].astype(np.float32) / 255.0
+    return np.clip(canvas[..., :3].astype(np.float32) + base.astype(np.float32) * (1 - a) + 0.5,
+                   0, 255).astype(np.uint8)
 
 
 def build_base(style: Style, w: int, h: int) -> np.ndarray:
-    """Static background of a cover (colour/gradient + image + texture), BGR uint8."""
+    """Static background of a cover (colour/gradient + image + base decor + texture), BGR uint8."""
     cols = style.background
     if len(cols) >= 2:
         t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
@@ -588,6 +1158,12 @@ def build_base(style: Style, w: int, h: int) -> np.ndarray:
         interp = cv2.INTER_AREA if (iw > w or ih > h) else cv2.INTER_LINEAR
         img = cv2.resize(style.image, (w, h), interpolation=interp)
         base = alpha_over_bgr(base, img) if img.shape[2] == 4 else img[..., :3].copy()
+    under = [d for d in style.decor if d.get("layer") == "base"]
+    if under:
+        canvas = np.zeros((h, w, 4), np.uint8)
+        for d in under:
+            _draw_decor(canvas, d, w, h)
+        base = _composite_canvas_onto(base, canvas)
     if style.texture > 0:
         base = add_grain(base, style.texture)
     return np.ascontiguousarray(base)
@@ -603,11 +1179,16 @@ def build_top(style: Style, w: int, h: int, slot_px: Rect) -> np.ndarray:
         cv2.rectangle(top, (sx - half, sy - half), (sx + sw - 1 + half, sy + sh - 1 + half),
                       (*style.slot_border, 255), t)
     for d in style.decor:
-        _draw_decor(top, d, w, h)
+        if d.get("layer") != "base":
+            _draw_decor(top, d, w, h)
     if style.title:
         cx, cy = style.title_pos
-        draw_text_fit(top, style.title, (cx * w, cy * h), style.title_size * h, 0.9 * w,
-                      (*style.title_color, 255), style.title_font)
+        _draw_text_any(top, style.title, (cx * w, cy * h), style.title_size * h, style.title_color,
+                       font_path=style.title_font_file, font_style=style.title_font_style,
+                       ink_w=style.title_width * w if style.title_width else None,
+                       max_w=None if style.title_width else 0.9 * w,
+                       tracking=style.title_tracking, shadow=style.title_shadow,
+                       shadow_offset=style.title_shadow_offset, hershey=style.title_font)
     if style.overlay is not None:
         ov = cv2.resize(style.overlay, (w, h), interpolation=cv2.INTER_AREA)
         top = premult_over(top, ov)
@@ -638,16 +1219,25 @@ class Sticker:
         self.last_patch: Optional[np.ndarray] = None
 
     @property
+    def _live(self) -> bool:
+        return not (self.frozen and self.frozen_patch is not None)
+
+    @property
     def needs_mask(self) -> bool:
-        return self.style.mode == "cutout" and not (self.frozen and self.frozen_patch is not None)
+        return self.style.mode == "cutout" and self._live
+
+    @property
+    def needs_faces(self) -> bool:
+        return bool(self.style.face_layout) and self._live
 
     def toggle_freeze(self) -> bool:
         self.frozen = not self.frozen
         self.frozen_patch = self.last_patch.copy() if (self.frozen and self.last_patch is not None) else None
         return self.frozen
 
-    def compose(self, cam: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
-        """Build this frame's cover patch from the raw camera frame (+ person mask)."""
+    def compose(self, cam: np.ndarray, mask: Optional[np.ndarray],
+                faces: Optional[Sequence[np.ndarray]] = None) -> np.ndarray:
+        """Build this frame's cover patch from the raw camera frame (+ person mask, + face landmarks)."""
         x, y, w, h = self.rect
         sx, sy, sw, sh = self.slot_px
         patch = self.base.copy()
@@ -659,6 +1249,8 @@ class Sticker:
             patch[sy:sy + sh, sx:sx + sw] = (live.astype(np.float32) * a + bg * (1.0 - a) + 0.5).astype(np.uint8)
         else:   # window mode (or cutout without a segmenter)
             patch[sy:sy + sh, sx:sx + sw] = live
+        if faces and self.style.face_layout:
+            draw_face_stickers(patch[sy:sy + sh, sx:sx + sw], faces, (x + sx, y + sy), self.style)
         if self.top_bbox is not None:
             bx, by, bw, bh = self.top_bbox
             region = patch[by:by + bh, bx:bx + bw].astype(np.float32)
@@ -666,12 +1258,13 @@ class Sticker:
                                                     0, 255).astype(np.uint8)
         return patch
 
-    def render(self, out: np.ndarray, cam: np.ndarray, mask: Optional[np.ndarray]) -> None:
+    def render(self, out: np.ndarray, cam: np.ndarray, mask: Optional[np.ndarray],
+               faces: Optional[Sequence[np.ndarray]] = None) -> None:
         x, y, w, h = self.rect
         if self.frozen and self.frozen_patch is not None:
             out[y:y + h, x:x + w] = self.frozen_patch
             return
-        patch = self.compose(cam, mask)
+        patch = self.compose(cam, mask, faces)
         self.last_patch = patch
         if self.frozen:                 # frozen before it was ever drawn: capture now
             self.frozen_patch = patch.copy()
@@ -756,6 +1349,36 @@ class Segmenter:
 
     def close(self) -> None:
         self._seg.close()
+
+
+class FaceTracker:
+    """MediaPipe Tasks FaceLandmarker (VIDEO mode) -> 478 face-mesh points per face."""
+
+    def __init__(self, model_path: Path, num_faces: int = 2):
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions
+        from mediapipe.tasks.python import vision
+        self._mp = mp
+        opts = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(model_path)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=num_faces,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        self._fl = vision.FaceLandmarker.create_from_options(opts)
+        self._ts = _Timestamps()
+
+    def detect(self, rgb: np.ndarray, ts_ms: int) -> list[np.ndarray]:
+        """Returns a list of (478, 2) float32 arrays in pixels."""
+        H, W = rgb.shape[:2]
+        img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+        res = self._fl.detect_for_video(img, self._ts.next(ts_ms))
+        return [np.array([[p.x * W, p.y * H] for p in face], np.float32) for face in res.face_landmarks]
+
+    def close(self) -> None:
+        self._fl.close()
 
 
 # =============================================================================
@@ -857,12 +1480,14 @@ HELP_TEXT = ("q/Esc quit | space place | n/p style | u undo | c clear | f freeze
 class App:
     """Per-frame pipeline. Tracker/segmenter are injected so tests can fake them."""
 
-    def __init__(self, styles: list[Style], tracker, segmenter=None, size: tuple[int, int] = (1280, 720)):
+    def __init__(self, styles: list[Style], tracker, segmenter=None, size: tuple[int, int] = (1280, 720),
+                 face_tracker=None):
         if not styles:
             raise ValueError("no styles available")
         self.styles = styles
         self.tracker = tracker
         self.segmenter = segmenter
+        self.face_tracker = face_tracker
         self.W, self.H = size
         self.idx = 0
         self.stickers: list[Sticker] = []
@@ -927,6 +1552,9 @@ class App:
         mask = None
         if self.segmenter is not None and any(s.needs_mask for s in self.stickers):
             mask = self.segmenter.segment(rgb, ts_ms)
+        faces = None
+        if self.face_tracker is not None and any(s.needs_faces for s in self.stickers):
+            faces = self.face_tracker.detect(rgb, ts_ms)
 
         # 2) gesture -> maybe place a cover
         state = self.gesture.update(hands, now)
@@ -942,7 +1570,7 @@ class App:
             if any(o.rect[0] <= x and o.rect[1] <= y and x + w <= o.rect[0] + o.rect[2]
                    and y + h <= o.rect[1] + o.rect[3] for o in self.stickers[i + 1:]):
                 continue
-            s.render(out, frame, mask)
+            s.render(out, frame, mask, faces)
 
         # 4) live box + feedback
         self._draw_live(out, state)
@@ -1141,6 +1769,12 @@ def main(argv=None) -> int:
             segmenter = Segmenter(ensure_model("selfie_segmenter.tflite"))
         except Exception as e:  # noqa: BLE001
             warn(f"segmenter unavailable, cutout covers will act like windows: {e}")
+    face_tracker = None
+    if any(s.face_layout for s in styles):
+        try:
+            face_tracker = FaceTracker(ensure_model("face_landmarker.task"))
+        except Exception as e:  # noqa: BLE001
+            warn(f"face tracker unavailable, face stickers disabled: {e}")
 
     W, H = args.width, args.height
     cap = open_camera(args.camera, W, H)
@@ -1159,7 +1793,7 @@ def main(argv=None) -> int:
         else:
             log(f"recording to {args.record} at {fps:.0f} fps")
 
-    app = App(styles, tracker, segmenter, (W, H))
+    app = App(styles, tracker, segmenter, (W, H), face_tracker=face_tracker)
     win = APP_NAME
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win, W, H)
@@ -1200,6 +1834,8 @@ def main(argv=None) -> int:
         tracker.close()
         if segmenter is not None:
             segmenter.close()
+        if face_tracker is not None:
+            face_tracker.close()
         cv2.destroyAllWindows()
     return 0
 

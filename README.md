@@ -2,7 +2,7 @@
 
 A real-time webcam toy. Hold up both hands and a green box appears between them. Pinch thumb + index on **both** hands at the same time and the box turns into a **live album-cover-style filter** at that spot. The camera keeps showing through the cover's window (or your cut-out silhouette), styled like the cover. Place as many as you like. They stack, and the newest one goes on top.
 
-Built with Python, OpenCV and the MediaPipe **Tasks** API (`HandLandmarker` + `ImageSegmenter`).
+Built with Python, OpenCV, Pillow and the MediaPipe **Tasks** API (`HandLandmarker`, `ImageSegmenter`, `FaceLandmarker`).
 
 ---
 
@@ -23,6 +23,7 @@ On first run, the two models are downloaded into `./models/`:
 |---|---|
 | `hand_landmarker.task` | hand tracking (always) |
 | `selfie_segmenter.tflite` | person cutout (only loaded if a `cutout` style exists) |
+| `face_landmarker.task` | face stickers (only loaded if a style uses `face_stickers`) |
 
 Check that everything works without a webcam:
 
@@ -67,6 +68,25 @@ ALBUM_SKIP_MODELS=1 python test_album_filter.py # pure logic only, fully offline
 
 ---
 
+## Album styles (`covers.json`)
+
+These come first when you cycle with `n`/`p` or click. They are drawn entirely from code, with no artwork files. Fonts come from the macOS system font folders.
+
+| name | look |
+|---|---|
+| Sweetboy | soft faded film photo with a light pink cast |
+| Bairan | old letter paper with faint handwriting + a postmark, framed **pencil-sketch** box, red Hindi title **बैरण** (Kohinoor Bold) with a soft shadow, **बंजारे** bottom-right |
+| blond | light grey paper, photo box in the middle, **blond** in Helvetica Neue Bold Italic, barcode + parental-advisory tag at the bottom |
+| French Exit | high-contrast black → coral-red duotone with grain |
+| Ballads 1 | dark flash photo, pixelated |
+| Nectar | red-lit face in a dark room (black → red duotone + vignette) |
+| DAMN. | full-bleed photo with a huge red **DAMN.** in Times New Roman (the font used on the original cover), spanning the full width |
+| SOUR | you cut out onto lilac, your **face covered in stickers** (stars, hearts, butterflies, flowers, smileys, gems) that track your face as you move, letter tiles spelling SOUR on your lip, advisory tag |
+
+Notes:
+- The blond lettering on the real cover is a custom design. Helvetica Neue Bold Italic is the closest system font.
+- SOUR's stickers are pinned to MediaPipe face-mesh points (forehead, cheeks, temples). They scale and rotate with your head, and work for 2 faces.
+
 ## Built-in styles (all original)
 
 | name | look |
@@ -103,9 +123,11 @@ No real album artwork is bundled. Add your own (below).
    ```
 4. Restart the app. If a referenced file is missing, that style is skipped with a warning, and the app still starts.
 
-The shipped `covers.json` has two working examples using the original placeholder art in `covers/`:
+`covers.example.json` has two more examples that use image files in `covers/`:
 - **Example Window**: an image with a b/w + grain photo window
-- **Example Cutout**: a gradient background, a person cutout, and a transparent PNG overlay with title and stars
+- **Example Cutout**: a gradient background, a person cutout, and a transparent PNG overlay
+
+Try them with `--styles covers.example.json`.
 
 ### Style keys
 
@@ -117,19 +139,41 @@ The shipped `covers.json` has two working examples using the original placeholde
 | `image` | cover image, resized to the box; PNG alpha is composited over `background` | — |
 | `slot` | `[x, y, w, h]` normalised inside the cover: where the live camera appears (also the cutout area) | `[0,0,1,1]` |
 | `slot_border`, `slot_border_width` | frame colour around the slot; width as a fraction of cover width | none, `0.012` |
-| `effect` | string or list, applied in order: `pixelate`, `grain`, `bw`, `duotone`, `blur`, `posterize` | none |
+| `effect` | string or list, applied in order: `pixelate`, `grain`, `bw`, `duotone`, `blur`, `posterize`, `tint`, `contrast`, `saturation`, `vignette`, `sketch` | none |
 | `pixel_blocks` | blocks across the slot for `pixelate` | 16 |
 | `grain` | noise sigma for `grain` | 18 |
 | `duotone` | `["#shadows", "#highlights"]` | — |
 | `blur_radius` | for `blur` | 6 |
 | `levels` | for `posterize` | 4 |
+| `tint`, `tint_strength` | colour wash for `tint` | `#FFA0B4`-ish, 0.25 |
+| `contrast`, `brightness` | for `contrast` (1.0 = unchanged; brightness −255…255) | 1.0, 0 |
+| `saturation` | for `saturation` (0 = grey, 1 = unchanged, >1 = punchier) | 1.0 |
+| `vignette` | darkening at the corners, 0…1 | 0.5 |
+| `sketch_blur` | for `sketch` (pencil drawing); follow with `duotone` to pick ink/paper colours | 21 |
 | `texture` | static grain baked into the background (paper feel) | 0 |
-| `title`, `title_color`, `title_pos` `[cx, cy]`, `title_size` (fraction of height), `title_font` (`simplex`/`duplex`/`triplex`/`complex`/`script`) | text; auto-shrunk to 90 % of cover width | — |
+| `title`, `title_color`, `title_pos` `[cx, cy]`, `title_size` (ink height, fraction of cover height) | text, centred on `title_pos`; auto-shrunk to 90 % of cover width | — |
+| `title_font` | a font file, e.g. `"Times New Roman.ttf"`, or a list of fallbacks. Looked up next to covers.json, then in the system font folders. Or an OpenCV font name (`duplex`, `triplex`, ...) | OpenCV duplex |
+| `title_font_style` | face inside a `.ttc` collection, e.g. `"Bold Italic"`, `"Bold"` | — |
+| `title_width` | make the title exactly this wide (fraction of cover width), e.g. `0.995` for DAMN. | — |
+| `title_shadow`, `title_shadow_offset` `[dx, dy]` (fraction of text height) | drop shadow | — |
+| `title_tracking` | extra letter spacing (fraction of font size; Latin only) | 0 |
 | `overlay` | transparent PNG resized to the cover, drawn on top of everything (labels, stickers, lettering) | — |
 | `aspect` | e.g. `1.0` = square, fitted and centred inside your hand box | free |
-| `decor` | extra vector bits: `{"type":"barcode","pos":[cx,cy],"size":[w,h]}`, `{"type":"label","text":"SIDE A","pos":[cx,cy],"size":0.03,"color":"#fff","bg":"#000"}`, `{"type":"sparkles","count":12,"area":[x,y,w,h],"size":0.03,"colors":[...],"seed":1}` | — |
+| `decor` | list of extra bits (see below) | — |
+| `face_stickers` | `true`, or `{"count": 32, "seed": 4, "scale": 1.0, "icon_ratio": 0.38, "lip_text": "SOUR"}`: stickers that track your face | — |
 
-Tip: lettering looks much better as an `overlay` PNG made in any image editor than as `title` (OpenCV only has Hershey fonts).
+**Decor types** (`pos` = centre, normalised):
+- `{"type":"text","text":"बंजारे","font":"Kohinoor.ttc","font_style":"Semibold","pos":[cx,cy],"size":0.04,"color":"#111"}`: any extra text, in any script your font supports
+- `{"type":"advisory","pos":[cx,cy],"size":0.1}`: black/white explicit-content label (`size` = width)
+- `{"type":"barcode","pos":[cx,cy],"size":[w,h],"digits":"0 12345 67890 5"}`
+- `{"type":"label","text":"SIDE A","pos":[cx,cy],"size":0.03,"color":"#fff","bg":"#000"}`
+- `{"type":"sparkles","count":12,"area":[x,y,w,h],"size":0.03,"colors":[...],"seed":1}`
+- `{"type":"scribbles","rows":16,"opacity":0.2,"seed":11}`: faint handwriting, drawn **under** the photo
+- `{"type":"stamp","pos":[cx,cy],"size":0.08,"opacity":0.25}`: faded postmark, drawn under the photo
+
+Any decor can take `"layer": "base"` (under the live slot) or `"top"` (over it). Keys starting with `_` (like `_look`) are ignored, so use them for notes.
+
+Fonts: with Pillow installed (it's in requirements.txt), `title_font` and `text` decor render real TrueType/OpenType fonts. Without Pillow, or if a font file isn't found, text falls back to OpenCV's built-in font with a warning.
 
 ---
 
@@ -154,16 +198,23 @@ Tip: lettering looks much better as an `overlay` PNG made in any image editor th
 - Use `--width 960 --height 540`.
 - Cutout styles run the segmenter each frame. Freeze covers you're done with (`f`); a frozen cover costs nothing. Covers fully hidden under newer ones are skipped automatically. At most 24 covers are kept (the oldest are dropped).
 
+**Hindi / Devanagari text looks wrong**
+- Kohinoor (ships with macOS) is used for बैरण / बंजारे. Words with a pre-base vowel sign (ि, as in "दिल") need text shaping. Install it with `brew install libraqm`, and Pillow picks it up automatically.
+
+**Face stickers don't appear**
+- They only appear on a placed SOUR cover, and only where your face is inside it. Face the camera with your face well lit. The console says if `face_landmarker.task` couldn't be loaded.
+
 **Model download fails** (offline / SSL)
-- Download the two URLs in `MODEL_URLS` at the top of `album_filter.py` manually into `./models/`.
+- Download the URLs in `MODEL_URLS` at the top of `album_filter.py` manually into `./models/`.
 
 ## Files
 
 ```
 album_filter.py        the app (HandTracker, Segmenter, Gesture, Sticker, Style + effects, App)
 test_album_filter.py   headless tests (synthetic frames + fake landmarks; one test loads the real models)
-covers.json            sample custom styles (window + cutout)
-covers/                your cover images (ships with two original placeholder images)
+covers.json            the album styles (Sweetboy, Bairan, blond, French Exit, Ballads 1, Nectar, DAMN., SOUR)
+covers.example.json    two examples that use image files (window + cutout with overlay)
+covers/                your cover images (ships with two placeholder images for the examples)
 models/                downloaded MediaPipe models (auto)
 screenshots/           saved with `s`
 ```

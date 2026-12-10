@@ -65,6 +65,31 @@ class FakeSegmenter:
         return 1.0 - m if self.invert else m
 
 
+def fake_face(cx: float = 640, cy: float = 330, width: float = 200, mirrored: bool = False) -> np.ndarray:
+    """478 face-mesh points: all at the face centre, except the ones the sticker code reads."""
+    lm = np.zeros((478, 2), np.float32)
+    lm[:] = (cx, cy)
+    rng = np.random.default_rng(0)
+    for ids in af.FACE_REGIONS.values():          # scatter region points over the upper face
+        for i in ids:
+            lm[i] = (cx + rng.uniform(-0.35, 0.35) * width, cy + rng.uniform(-0.45, 0.1) * width)
+    left, right = (cx - width / 2, cy), (cx + width / 2, cy)
+    lm[af.LM_FACE_LEFT], lm[af.LM_FACE_RIGHT] = (right, left) if mirrored else (left, right)
+    ea, eb = (cx - width * 0.3, cy - 20), (cx + width * 0.3, cy - 20)
+    lm[af.LM_EYE_A], lm[af.LM_EYE_B] = (eb, ea) if mirrored else (ea, eb)
+    lm[af.LM_LIP_BOTTOM] = (cx, cy + width * 0.45)
+    return lm
+
+
+class FakeFaceTracker:
+    def __init__(self):
+        self.calls = 0
+
+    def detect(self, rgb, ts_ms):
+        self.calls += 1
+        return [fake_face()]
+
+
 def style(**kw) -> af.Style:
     s = af.parse_style({"name": "t", **kw}, None)
     assert s is not None, kw
@@ -252,10 +277,13 @@ class TestSticker(unittest.TestCase):
 
     def test_builtin_and_example_styles_render(self):
         mask = FakeSegmenter().segment(self.cam, 0)
-        for s in af.load_styles(af.ROOT / "covers.json"):
+        styles = af.load_styles(af.ROOT / "covers.json")
+        if (af.ROOT / "covers.example.json").exists():
+            styles += af.load_styles(af.ROOT / "covers.example.json", only_custom=True)
+        for s in styles:
             for rect in [(0, 0, 61, 61), (300, 100, 500, 400), (W - 200, H - 150, 200, 150)]:
                 out = self.cam.copy()
-                af.Sticker(s, rect).render(out, self.cam, mask)
+                af.Sticker(s, rect).render(out, self.cam, mask, [fake_face()])
 
     def test_freeze(self):
         st = af.Sticker(style(), (0, 0, 200, 200))
@@ -453,6 +481,145 @@ class TestApp(unittest.TestCase):
             self.assertIsNotNone(cv2.imread(str(p)))
 
 
+class TestNewEffects(unittest.TestCase):
+    def setUp(self):
+        self.img = synthetic_frame()[100:400, 200:600].copy()
+
+    def test_tint(self):
+        black = np.zeros((4, 4, 3), np.uint8)
+        out = af.apply_effects(black, style(effect="tint", tint="#FF0000", tint_strength=0.5))
+        self.assertEqual(tuple(out[0, 0]), (0, 0, 128))
+
+    def test_contrast_brightness(self):
+        mid = np.full((4, 4, 3), 100, np.uint8)
+        out = af.apply_effects(mid, style(effect="contrast", contrast=2.0, brightness=10))
+        self.assertEqual(int(out[0, 0, 0]), (100 - 128) * 2 + 128 + 10)
+
+    def test_saturation_zero_is_gray(self):
+        out = af.apply_effects(self.img, style(effect="saturation", saturation=0.0))
+        self.assertLessEqual(int(np.abs(out[..., 0].astype(int) - out[..., 2].astype(int)).max()), 2)
+
+    def test_vignette_darkens_corners_only(self):
+        white = np.full((100, 100, 3), 200, np.uint8)
+        out = af.apply_effects(white, style(effect="vignette", vignette=0.8))
+        self.assertGreater(int(out[50, 50, 0]), 195)
+        self.assertLess(int(out[0, 0, 0]), 80)
+
+    def test_sketch_is_mostly_white_paper(self):
+        out = af.apply_effects(self.img, style(effect=["sketch"]))
+        self.assertEqual(out.shape, self.img.shape)
+        self.assertGreater(float(out.mean()), 180)
+
+
+class TestTextAndDecor(unittest.TestCase):
+    def font(self, name):
+        p = af.resolve_font(name)
+        if p is None or af.PILImage is None:
+            self.skipTest(f"font {name} / Pillow not available")
+        return p
+
+    def test_render_text_size_and_width(self):
+        p = self.font("Times New Roman.ttf")
+        img = af.render_text("DAMN.", p, None, (0, 0, 255), ink_w=500)
+        self.assertEqual(img.shape[2], 4)
+        self.assertLessEqual(abs(img.shape[1] - 500), 3)
+        img = af.render_text("DAMN.", p, None, (0, 0, 255), ink_h=80)
+        self.assertLessEqual(abs(img.shape[0] - 80), 3)
+
+    def test_devanagari_and_ttc_face(self):
+        p = self.font("Kohinoor.ttc")
+        self.assertEqual(af._face_index(str(p), "Bold"), 3) if "Kohinoor" in p.name else None
+        img = af.render_text("बैरण", p, "Bold", (30, 20, 210), ink_h=60, shadow=(100, 100, 160))
+        self.assertIsNotNone(img)
+        self.assertGreater(int((img[..., 3] > 128).sum()), 500)
+
+    def test_missing_font_falls_back(self):
+        s = af.parse_style({"name": "x", "title": "hi", "title_font": "NoSuchFont-123.ttf"}, None)
+        self.assertIsNone(s.title_font_file)
+        top = af.build_top(s, 300, 300, (0, 0, 300, 300))
+        self.assertGreater(int(top[..., 3].sum()), 0)          # Hershey text still drawn
+
+    def test_advisory_label(self):
+        canvas = np.zeros((300, 300, 4), np.uint8)
+        af._draw_decor(canvas, {"type": "advisory", "pos": [0.5, 0.5], "size": 0.5}, 300, 300)
+        block = canvas[110:190, 80:220]
+        self.assertTrue((block[..., 3] == 255).mean() > 0.95)    # opaque
+        self.assertTrue((block[..., :3] == 255).all(axis=2).mean() > 0.2)   # white band
+        self.assertTrue((block[..., :3] == 0).all(axis=2).mean() > 0.2)     # black parts
+
+    def test_base_layer_decor_is_under_the_live_slot(self):
+        s = style(background="#FFFFFF", slot=[0.25, 0.25, 0.5, 0.5],
+                  decor=[{"type": "scribbles", "opacity": 1.0, "color": "#000000", "rows": 30}])
+        self.assertEqual(s.decor[0]["layer"], "base")
+        st = af.Sticker(s, (0, 0, 400, 400))
+        self.assertLess(float(st.base.mean()), 254)             # scribbles on the paper
+        cam = np.full((H, W, 3), 77, np.uint8)
+        out = np.zeros_like(cam)
+        st.render(out, cam, None)
+        self.assertTrue((out[100:300, 100:300] == 77).all())   # live slot is clean
+
+
+class TestFaceStickers(unittest.TestCase):
+    def test_layout_is_deterministic(self):
+        a = af.make_face_layout({"seed": 3, "count": 10})
+        self.assertEqual(a, af.make_face_layout({"seed": 3, "count": 10}))
+        self.assertEqual(len(a), 10)
+
+    def test_stickers_follow_the_face(self):
+        s = style(face_stickers={"count": 20, "lip_text": "SOUR"})
+        self.assertIsNotNone(s.face_text_sprite)
+        cam = np.full((H, W, 3), 90, np.uint8)
+        st = af.Sticker(s, (300, 50, 700, 600))
+        plain, one, moved = (np.zeros_like(cam) for _ in range(3))
+        st.render(plain, cam, None, [])
+        st.render(one, cam, None, [fake_face(640, 330)])
+        st.render(moved, cam, None, [fake_face(500, 330)])
+        self.assertTrue((plain[50:650, 300:1000] == 90).all())
+        diff1 = np.abs(one.astype(int) - plain.astype(int)).sum(2) > 0
+        diff2 = np.abs(moved.astype(int) - plain.astype(int)).sum(2) > 0
+        self.assertGreater(int(diff1.sum()), 2000)
+        ys, xs = np.nonzero(diff1)
+        self.assertLess(abs(xs.mean() - 640), 80)               # centred on the face
+        self.assertLess(np.nonzero(diff2)[1].mean(), xs.mean() - 80)   # moved with it
+
+    def test_mirrored_landmarks_keep_stickers_upright(self):
+        s = style(face_stickers={"count": 1, "seed": 1})
+        cam = np.full((H, W, 3), 90, np.uint8)
+        a, b = np.zeros_like(cam), np.zeros_like(cam)
+        af.Sticker(s, (0, 0, W, H)).render(a, cam, None, [fake_face()])
+        af.Sticker(s, (0, 0, W, H)).render(b, cam, None, [fake_face(mirrored=True)])
+        self.assertTrue(np.array_equal(a, b))
+
+    def test_app_runs_face_tracker_only_when_needed(self):
+        ft = FakeFaceTracker()
+        styles = af.load_styles(None) + [style(name="faces", face_stickers=True)]
+        app = af.App(styles, FakeTracker(), FakeSegmenter(), (W, H), face_tracker=ft)
+        cam = synthetic_frame()
+        app.process(cam, 0.0)
+        self.assertEqual(ft.calls, 0)
+        app.idx = len(styles) - 1
+        app.place(app.default_box(), 0.1)
+        app.process(cam, 0.2)
+        self.assertEqual(ft.calls, 1)
+        app.handle_key(ord("f"), 0.3)        # frozen -> no more face tracking
+        app.process(cam, 0.4)
+        app.process(cam, 0.5)
+        self.assertEqual(ft.calls, 1)        # frozen patch captured from the last frame
+
+
+class TestShippedAlbumStyles(unittest.TestCase):
+    def test_all_album_styles_load_with_their_fonts(self):
+        custom = af.load_styles(af.ROOT / "covers.json", only_custom=True)
+        names = [s.name for s in custom]
+        self.assertEqual(names, ["Sweetboy", "Bairan", "blond", "French Exit", "Ballads 1", "Nectar", "DAMN.", "SOUR"])
+        allstyles = af.load_styles(af.ROOT / "covers.json")
+        self.assertEqual(allstyles[0].name, "Sweetboy")         # custom styles come first
+        by = {s.name: s for s in custom}
+        self.assertTrue(by["SOUR"].face_layout and by["SOUR"].mode == "cutout")
+        if af.PILImage is not None and af.resolve_font("Times New Roman.ttf"):
+            self.assertEqual(by["DAMN."].title_font_file.name, "Times New Roman.ttf")
+
+
 @unittest.skipIf(os.environ.get("ALBUM_SKIP_MODELS"), "ALBUM_SKIP_MODELS set")
 class TestRealModels(unittest.TestCase):
     """Loads the real MediaPipe Tasks models (downloads them once) and runs them on a synthetic frame."""
@@ -477,6 +644,19 @@ class TestRealModels(unittest.TestCase):
         finally:
             tracker.close()
             seg.close()
+
+    def test_face_tracker_runs(self):
+        try:
+            path = af.ensure_model("face_landmarker.task")
+        except RuntimeError as e:
+            self.skipTest(f"model unavailable (offline?): {e}")
+        ft = af.FaceTracker(path)
+        try:
+            rgb = cv2.cvtColor(synthetic_frame(), cv2.COLOR_BGR2RGB)
+            self.assertIsInstance(ft.detect(rgb, 0), list)
+            self.assertIsInstance(ft.detect(rgb, 0), list)       # same timestamp: kept increasing
+        finally:
+            ft.close()
 
 
 if __name__ == "__main__":

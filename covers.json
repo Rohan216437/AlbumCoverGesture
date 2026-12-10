@@ -1,25 +1,100 @@
 {
-  "_help": "Custom cover styles. Image paths are relative to this file. Find a slot with: python album_filter.py --pick-slot covers/<file>.png",
+  "_help": "Album-style live filters. Everything is drawn from code (no artwork files). Fonts are looked up in the macOS font folders. Image/font paths are relative to this file. Find a slot with: python album_filter.py --pick-slot covers/<file>.png",
   "styles": [
     {
-      "name": "Example Window",
-      "mode": "window",
-      "image": "covers/example_window.png",
+      "name": "Sweetboy",
+      "_look": "soft faded film photo with a light pink cast",
       "aspect": 1.0,
-      "slot": [0.12, 0.12, 0.76, 0.56],
-      "slot_border": "#1E1E1E",
-      "slot_border_width": 0.01,
-      "effect": ["bw", "grain"],
+      "effect": ["saturation", "contrast", "tint", "vignette", "grain"],
+      "saturation": 0.85,
+      "contrast": 0.88, "brightness": 12,
+      "tint": "#FF9EB8", "tint_strength": 0.24,
+      "vignette": 0.25,
+      "grain": 7
+    },
+    {
+      "name": "Bairan",
+      "_look": "old letter paper with handwriting, framed pencil-sketch box, red Hindi title, artist bottom-right",
+      "aspect": 1.0,
+      "background": "#ECE6DA", "texture": 9,
+      "decor": [
+        {"type": "scribbles", "rows": 16, "opacity": 0.2, "seed": 11},
+        {"type": "stamp", "pos": [0.16, 0.86], "size": 0.075, "opacity": 0.22},
+        {"type": "text", "text": "बंजारे", "font": ["Kohinoor.ttc", "ITFDevanagari.ttc"], "font_style": "Semibold",
+         "pos": [0.845, 0.93], "size": 0.042, "color": "#1A1A1A"}
+      ],
+      "slot": [0.197, 0.197, 0.605, 0.605],
+      "slot_border": "#111111", "slot_border_width": 0.004,
+      "effect": ["sketch", "contrast", "duotone"],
+      "sketch_blur": 21, "contrast": 1.15,
+      "duotone": ["#141414", "#F3EADB"],
+      "title": "बैरण",
+      "title_font": ["Kohinoor.ttc", "ITFDevanagari.ttc"], "title_font_style": "Bold",
+      "title_color": "#D3151E", "title_pos": [0.5, 0.105], "title_size": 0.09,
+      "title_shadow": "#B87878", "title_shadow_offset": [0.04, 0.05]
+    },
+    {
+      "name": "blond",
+      "_look": "light grey paper, photo box in the middle, heavy italic lowercase title, barcode + advisory tag",
+      "aspect": 1.0,
+      "background": "#E4E3E1", "texture": 7,
+      "slot": [0.262, 0.154, 0.476, 0.71],
+      "effect": ["tint", "grain"], "tint": "#C89060", "tint_strength": 0.06, "grain": 6,
+      "title": "blond",
+      "title_font": ["HelveticaNeue.ttc", "Arial Bold Italic.ttf"], "title_font_style": "Bold Italic",
+      "title_color": "#0A0A0A", "title_pos": [0.5, 0.083], "title_size": 0.082,
+      "decor": [
+        {"type": "barcode", "pos": [0.5, 0.92], "size": [0.1, 0.05], "digits": "0 12345 67890 5"},
+        {"type": "advisory", "pos": [0.635, 0.922], "size": 0.075}
+      ]
+    },
+    {
+      "name": "French Exit",
+      "_look": "high-contrast black-to-coral-red duotone, grainy print",
+      "aspect": 0.926,
+      "effect": ["contrast", "duotone", "grain"],
+      "contrast": 1.3, "brightness": 8,
+      "duotone": ["#060102", "#F47C73"],
       "grain": 14
     },
     {
-      "name": "Example Cutout",
-      "mode": "cutout",
-      "background": ["#F28482", "#F6BD60"],
-      "overlay": "covers/example_overlay.png",
+      "name": "Ballads 1",
+      "_look": "dark flash photo, low-res and pixelated",
       "aspect": 1.0,
-      "effect": "posterize",
-      "levels": 6
+      "effect": ["contrast", "saturation", "tint", "vignette", "pixelate"],
+      "contrast": 1.2, "brightness": -28,
+      "saturation": 0.8,
+      "tint": "#3B2216", "tint_strength": 0.14,
+      "vignette": 0.6,
+      "pixel_blocks": 42
+    },
+    {
+      "name": "Nectar",
+      "_look": "face lit by red light in a dark room",
+      "aspect": 1.0,
+      "effect": ["contrast", "duotone", "vignette", "grain"],
+      "contrast": 1.25, "brightness": -22,
+      "duotone": ["#0A0405", "#FF2E22"],
+      "vignette": 0.55,
+      "grain": 10
+    },
+    {
+      "name": "DAMN.",
+      "_look": "full-bleed photo, huge red Times New Roman title across the top",
+      "aspect": 1.0,
+      "effect": ["contrast", "saturation"], "contrast": 1.08, "saturation": 1.1,
+      "title": "DAMN.",
+      "title_font": ["Times New Roman.ttf", "Times.ttc"],
+      "title_color": "#E3141B", "title_pos": [0.5, 0.098], "title_width": 0.995
+    },
+    {
+      "name": "SOUR",
+      "_look": "cut-out on lilac, face covered in stickers and gems, word stickers on the lip, advisory tag",
+      "mode": "cutout",
+      "aspect": 1.0,
+      "background": "#7E72C9",
+      "face_stickers": {"count": 32, "seed": 4, "lip_text": "SOUR"},
+      "decor": [{"type": "advisory", "pos": [0.915, 0.94], "size": 0.1}]
     }
   ]
 }
